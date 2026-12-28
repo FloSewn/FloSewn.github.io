@@ -9,6 +9,13 @@ interface Point {
   y: number;
 }
 
+interface MdnMeta {
+  z_dim: number;
+  action_dim: number;
+  hidden_dim: number;
+  n_gaussians: number;
+}
+
 // Box-Muller transform for standard normal samples N(0, 1)
 function randn(): number {
   let u = 0;
@@ -19,12 +26,15 @@ function randn(): number {
 }
 
 // Extracts intensity-weighted red car center (x, y) in 256x256 canvas coordinates
+// Uses a low threshold (0.08) + peak fallback so faint/blurry dream reconstructions remain visible
 function extractCarCenter(pixelsCHW: Float32Array, scale: number): Point | null {
   const planeSize = 64 * 64;
   let sumW = 0;
   let sumX = 0;
   let sumY = 0;
   let maxRed = 0;
+  let peakX = 32;
+  let peakY = 32;
 
   for (let y = 0; y < 64; y++) {
     for (let x = 0; x < 64; x++) {
@@ -33,8 +43,14 @@ function extractCarCenter(pixelsCHW: Float32Array, scale: number): Point | null 
       const g = pixelsCHW[planeSize + idx];
       const b = pixelsCHW[2 * planeSize + idx];
       const redness = Math.max(0, r - 0.5 * (g + b));
-      if (redness > maxRed) maxRed = redness;
-      if (redness > 0.22) {
+
+      if (redness > maxRed) {
+        maxRed = redness;
+        peakX = x + 0.5;
+        peakY = y + 0.5;
+      }
+
+      if (redness > 0.08) {
         const w = redness * redness;
         sumW += w;
         sumX += (x + 0.5) * w;
@@ -43,10 +59,18 @@ function extractCarCenter(pixelsCHW: Float32Array, scale: number): Point | null 
     }
   }
 
-  if (maxRed < 0.35 || sumW <= 0) return null;
+  if (maxRed < 0.1) return null;
+
+  if (sumW > 0) {
+    return {
+      x: (sumX / sumW) * scale,
+      y: (sumY / sumW) * scale,
+    };
+  }
+
   return {
-    x: (sumX / sumW) * scale,
-    y: (sumY / sumW) * scale,
+    x: peakX * scale,
+    y: peakY * scale,
   };
 }
 
@@ -59,6 +83,7 @@ export default function MemoryDreamDemo() {
     enc: ort.InferenceSession;
     dec: ort.InferenceSession;
     rnn: ort.InferenceSession;
+    meta: MdnMeta;
   } | null>(null);
 
   const [fps, setFps] = useState(0);
@@ -76,8 +101,8 @@ export default function MemoryDreamDemo() {
 
   const physics = useRef({ x: 32.0, y: 12.0, theta: 0.0, velocity: 0.0 });
   const lstmState = useRef<{ h: Float32Array; c: Float32Array }>({
-    h: new Float32Array(256),
-    c: new Float32Array(256),
+    h: new Float32Array(128),
+    c: new Float32Array(128),
   });
   const keys = useRef<{ [key: string]: boolean }>({});
 
@@ -90,12 +115,39 @@ export default function MemoryDreamDemo() {
     const loadModels = async () => {
       try {
         const hfBaseUrl = 'https://huggingface.co/FloSewn/worldmodels-racecar/resolve/main';
-        const [enc, dec, rnn] = await Promise.all([
+
+        const fetchMeta = async (): Promise<MdnMeta> => {
+          try {
+            const res = await fetch(`${hfBaseUrl}/mdnrnn_meta.json`);
+            if (res.ok) {
+              const json = await res.json();
+              return {
+                z_dim: json.z_dim ?? 32,
+                action_dim: json.action_dim ?? 2,
+                hidden_dim: json.hidden_dim ?? 128,
+                n_gaussians: json.n_gaussians ?? 5,
+              };
+            }
+          } catch {
+            // fallback below
+          }
+          return { z_dim: 32, action_dim: 2, hidden_dim: 128, n_gaussians: 5 };
+        };
+
+        const [enc, dec, rnn, meta] = await Promise.all([
           ort.InferenceSession.create(`${hfBaseUrl}/vae_encoder.onnx`),
           ort.InferenceSession.create(`${hfBaseUrl}/vae_decoder.onnx`),
           ort.InferenceSession.create(`${hfBaseUrl}/mdnrnn.onnx`),
+          fetchMeta(),
         ]);
-        setModels({ enc, dec, rnn });
+
+        // Initialize LSTM buffers with exact hidden_dim from mdnrnn_meta.json
+        lstmState.current = {
+          h: new Float32Array(meta.hidden_dim),
+          c: new Float32Array(meta.hidden_dim),
+        };
+
+        setModels({ enc, dec, rnn, meta });
       } catch (e) {
         console.error('Error loading ONNX models from Hugging Face:', e);
       }
@@ -128,10 +180,11 @@ export default function MemoryDreamDemo() {
   }, []);
 
   const resetSimulation = () => {
+    const hDim = models?.meta.hidden_dim ?? 128;
     physics.current = { x: 32.0, y: 12.0, theta: 0.0, velocity: 0.0 };
     lstmState.current = {
-      h: new Float32Array(256),
-      c: new Float32Array(256),
+      h: new Float32Array(hDim),
+      c: new Float32Array(hDim),
     };
   };
 
@@ -148,10 +201,10 @@ export default function MemoryDreamDemo() {
 
     const FIXED_TIME_STEP = 1000 / 30;
     const NUM_DREAM_STRANDS = 4;
-    const DECODE_STRIDE = 3;
-    const Z_DIM = 32;
-    const HIDDEN_DIM = 256;
-    const N_GAUSSIANS = 5;
+    const DECODE_STRIDE = 2;
+    const Z_DIM = models.meta.z_dim;
+    const HIDDEN_DIM = models.meta.hidden_dim;
+    const N_GAUSSIANS = models.meta.n_gaussians;
 
     const loop = async () => {
       if (!isRunning) return;
@@ -308,7 +361,7 @@ export default function MemoryDreamDemo() {
           dreamLatents.push(strandZ);
         }
 
-        // 7. INFERENCE: Strided VAE Decode (stride = 3 -> fast ~25-30 FPS)
+        // 7. INFERENCE: Strided VAE Decode (stride = 2 -> smooth curves at ~25 FPS)
         const decodedIndices: number[] = [];
         for (let t = DECODE_STRIDE - 1; t < stepsH; t += DECODE_STRIDE) {
           decodedIndices.push(t);
@@ -352,7 +405,7 @@ export default function MemoryDreamDemo() {
 
             for (let k = 0; k < numDecodedSteps; k++) {
               const pt = extractCarCenter(decodedStrands[s][k], scale);
-              if (!pt || !prevPt || Math.hypot(pt.x - prevPt.x, pt.y - prevPt.y) > 16 * scale) {
+              if (!pt || !prevPt || Math.hypot(pt.x - prevPt.x, pt.y - prevPt.y) > 24 * scale) {
                 break;
               }
 
